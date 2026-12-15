@@ -144,6 +144,41 @@ describe("ServerManager", () => {
       expect(mockClient.setAuthToken).not.toHaveBeenCalled();
     });
 
+    it("withholds a saved LAN token when the fallback host has a different identity", async () => {
+      const originalFetch = global.fetch;
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ Id: "other-server" })
+      }) as typeof fetch;
+      try {
+        mockPrefStorage.getItem.mockImplementation(async (key) => {
+          if (key === SAVED_ACCOUNTS_STORAGE_KEY) {
+            return [{
+              serverId: "server-A",
+              serverName: "Home",
+              serverUrl: "http://192.168.1.50:8096",
+              userId: "user-1",
+              userName: "Alice",
+              lastUsedAt: 100
+            }];
+          }
+          return [];
+        });
+        mockSecureStorage.getToken.mockResolvedValue("saved-token");
+
+        await expect(manager.switchAccount("server-A", "user-1")).rejects.toThrow(
+          "Unable to verify the saved local Jellyfin server"
+        );
+        expect(mockClient.setServerUrl).not.toHaveBeenCalled();
+        expect(mockClient.setAuthToken).not.toHaveBeenCalled();
+        expect(mockPrefStorage.setItem).not.toHaveBeenCalledWith(
+          ACTIVE_SESSION_STORAGE_KEY, expect.anything()
+        );
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
     it("throws error if account is not found", async () => {
       mockPrefStorage.getItem.mockResolvedValue([]);
 

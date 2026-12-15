@@ -241,13 +241,14 @@ export const useServerStore = create<ServerState>((set, get) => ({
   },
 
   autoDetectActiveConnection: async (serverId?: string) => {
+    // Capture before any await: an old detection must not follow a new account.
+    const session = useAuthStore.getState().session;
     let servers = get().savedServers;
     if (servers.length === 0) {
       servers = await serverManager.getSavedServers();
       set({ savedServers: servers });
     }
 
-    const session = useAuthStore.getState().session;
     const targetServerId = serverId || session?.serverId;
     const currentServer = servers.find((s) => s.id === targetServerId);
 
@@ -264,40 +265,48 @@ export const useServerStore = create<ServerState>((set, get) => ({
       targetServerId
     );
 
-    // Only mutate the singleton transport when detecting the currently signed-in
-    // server. Saved-server diagnostics for another server must never move creds.
-    if (session && targetServerId === session.serverId && result.activeUrl) {
-      const previousUrl = jellyfinClient.getServerUrl();
-      await queryClient.cancelQueries().catch(() => {});
-      jellyfinClient.setServerUrl(result.activeUrl);
-      const activeUrl = jellyfinClient.getServerUrl();
+    // Serialize the commit, not the network probe, with login/logout/profile switches.
+    return runIdentityTransition(async () => {
+      if (useAuthStore.getState().session !== session) return result;
 
-      useAuthStore.setState({
-        session: {
-          ...session,
-          serverUrl: activeUrl,
-          canonicalServerUrl:
-            session.canonicalServerUrl || currentServer?.url || session.serverUrl
+      // Only mutate the singleton transport when detecting the currently signed-in
+      // server. Saved-server diagnostics for another server must never move creds.
+      if (session && targetServerId === session.serverId && result.activeUrl) {
+        const previousUrl = jellyfinClient.getServerUrl();
+        // An unverified fallback is useful for diagnostics, never to move credentials.
+        if (result.strategy === "fallback") return result;
+        await queryClient.cancelQueries().catch(() => {});
+        if (useAuthStore.getState().session !== session) return result;
+        jellyfinClient.setServerUrl(result.activeUrl);
+        const activeUrl = jellyfinClient.getServerUrl();
+
+        useAuthStore.setState({
+          session: {
+            ...session,
+            serverUrl: activeUrl,
+            canonicalServerUrl:
+              session.canonicalServerUrl || currentServer?.url || session.serverUrl
+          }
+        });
+
+        set({
+          isLocalConnection: result.isLocal,
+          activeResolvedUrl: activeUrl
+        });
+
+        if (previousUrl !== activeUrl) {
+          await queryClient.invalidateQueries().catch(() => {});
         }
-      });
+
+        return { ...result, activeUrl };
+      }
 
       set({
         isLocalConnection: result.isLocal,
-        activeResolvedUrl: activeUrl
+        activeResolvedUrl: result.activeUrl
       });
 
-      if (previousUrl !== activeUrl) {
-        await queryClient.invalidateQueries().catch(() => {});
-      }
-
-      return { ...result, activeUrl };
-    }
-
-    set({
-      isLocalConnection: result.isLocal,
-      activeResolvedUrl: result.activeUrl
+      return result;
     });
-
-    return result;
   }
 }));
