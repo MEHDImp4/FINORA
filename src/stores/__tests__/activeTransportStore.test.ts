@@ -88,4 +88,40 @@ describe("serverStore active transport", () => {
     expect(useServerStore.getState().activeResolvedUrl).toBe("http://192.168.1.50:8096");
     expect(useServerStore.getState().isLocalConnection).toBe(true);
   });
+
+  it("does not move credentials to an unverified fallback route", async () => {
+    global.fetch = jest.fn().mockRejectedValue(new Error("offline")) as typeof fetch;
+    const previousSession = useAuthStore.getState().session;
+    const result = await useServerStore.getState().autoDetectActiveConnection("server-1");
+
+    expect(result.strategy).toBe("fallback");
+    expect(jellyfinClient.setServerUrl).not.toHaveBeenCalled();
+    expect(useAuthStore.getState().session).toBe(previousSession);
+  });
+
+  it("discards a late transport probe after the account has changed", async () => {
+    let finishProbe!: (response: Response) => void;
+    let probeStarted!: () => void;
+    const started = new Promise<void>((resolve) => { probeStarted = resolve; });
+    global.fetch = jest.fn().mockImplementation(() => {
+      probeStarted();
+      return new Promise<Response>((resolve) => { finishProbe = resolve; });
+    }) as typeof fetch;
+
+    const pending = useServerStore.getState().autoDetectActiveConnection("server-1");
+    await started;
+    const nextSession = {
+      ...useAuthStore.getState().session!,
+      token: "other-token",
+      userId: "user-2",
+      serverId: "server-2",
+      serverUrl: "https://other.example.com"
+    };
+    useAuthStore.setState({ session: nextSession });
+    finishProbe({ ok: true, json: async () => ({ Id: "server-1" }) } as Response);
+    await pending;
+
+    expect(jellyfinClient.setServerUrl).not.toHaveBeenCalled();
+    expect(useAuthStore.getState().session).toBe(nextSession);
+  });
 });
