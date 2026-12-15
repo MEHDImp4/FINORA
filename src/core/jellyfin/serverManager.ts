@@ -203,9 +203,28 @@ export class ServerManager {
       1500,
       serverId
     );
-    const activeServerUrl = normalizeServerUrlForCredentials(
+    let activeServerUrl = normalizeServerUrlForCredentials(
       detection.activeUrl || safeServerUrl
     ).url;
+
+    // Discovery's fallback is not evidence of server identity. A saved HTTPS
+    // canonical origin can remain usable offline, but never attach credentials
+    // to an unverified new origin or recycled cleartext LAN address.
+    if (detection.strategy === "fallback") {
+      const canonical = normalizeServerUrlForCredentials(safeServerUrl);
+      if (!canonical.isHttps) {
+        const verification = await autoDetectServerConnection(
+          canonical.url, undefined, canonical.url, 1500, serverId
+        );
+        if (verification.strategy !== "local-lan") {
+          throw new FinoraError(
+            "Unable to verify the saved local Jellyfin server",
+            "SERVER_IDENTITY_UNVERIFIED"
+          );
+        }
+      }
+      activeServerUrl = canonical.url;
+    }
 
     // Persist the stable canonical identity first. If storage fails, the singleton
     // client remains untouched and the caller can safely restore the previous UI session.
