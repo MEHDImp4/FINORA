@@ -70,6 +70,8 @@ Built with Expo SDK 57, React Native 0.86, and TypeScript, it combines native ha
 
 ## 📱 FINORA in Action
 
+The feature overview below describes the app experience. Device screenshots have not yet been added to this repository.
+
 <!--
   SCREENSHOT INSTRUCTIONS:
   To display screenshots in this section:
@@ -375,3 +377,7 @@ FINORA is free software, licensed under the **GNU General Public License v3.0** 
 ### Acknowledgements & Credits
 - The awesome [Jellyfin](https://jellyfin.org/) project and community for creating the open-source media system.
 - The [Expo](https://expo.dev/) and [React Native](https://reactnative.dev/) teams for the modern mobile development platform.
+
+---
+
+[Developer portfolio](https://github.com/MEHDImp4) · [Issues](https://github.com/MEHDImp4/FINORA/issues) · [Actions](https://github.com/MEHDImp4/FINORA/actions)
