@@ -52,7 +52,7 @@ describe("DWN-01 download disk-space preflight", () => {
         localPath: "file:///dl/movie-fits.mp4"
       },
       { totalTicks: 3600 * 10_000_000 },
-      { quality: "1080p", headers: { "X-Emby-Token": "t" } }
+      { quality: "1080p" }
     );
 
     expect(item.status).toBe("downloading");
@@ -71,7 +71,7 @@ describe("DWN-01 download disk-space preflight", () => {
         localPath: "file:///dl/movie-too-big.mp4"
       },
       { totalTicks: 3600 * 10_000_000 },
-      { quality: "1080p", headers: { "X-Emby-Token": "t" } }
+      { quality: "1080p" }
     );
 
     expect(item.status).toBe("failed");
@@ -95,7 +95,7 @@ describe("DWN-01 download disk-space preflight", () => {
         localPath: "file:///dl/movie-enospc.mp4"
       },
       undefined,
-      { headers: { "X-Emby-Token": "t" } }
+      {}
     );
     await settle();
 

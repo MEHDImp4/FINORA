@@ -67,12 +67,15 @@ describe("DownloadManager — account/server isolation and lifecycle", () => {
     const pathB = buildDownloadRelativePath(B, "shared-movie");
     expect(pathA).not.toBe(pathB);
 
+    restoreSessionMock.mockResolvedValue(sessionFor(A));
     const managerA = new DownloadManager();
     await managerA.startDownload(itemFor("shared-movie"), undefined, {
       headers: getDownloadHeaders("token-A"),
       quality: "original",
       identity: A
     });
+    await settle();
+    restoreSessionMock.mockResolvedValue(sessionFor(B));
     const managerB = new DownloadManager();
     await managerB.startDownload(itemFor("shared-movie"), undefined, {
       headers: getDownloadHeaders("token-B"),
@@ -93,14 +96,17 @@ describe("DownloadManager — account/server isolation and lifecycle", () => {
     const pathC = buildDownloadRelativePath(C, "shared-movie");
     expect(pathA).not.toBe(pathC);
 
+    restoreSessionMock.mockResolvedValue(sessionFor(A));
     const managerA = new DownloadManager();
     await managerA.startDownload(itemFor("shared-movie"), undefined, {
       headers: getDownloadHeaders("t"),
       quality: "original",
       identity: A
     });
+    await settle();
+    restoreSessionMock.mockResolvedValue(sessionFor(C));
     const managerC = new DownloadManager();
-    await managerC.startDownload(itemFor("shared-movie"), undefined, {
+    await managerC.startDownload({ ...itemFor("shared-movie"), downloadUrl: `${C.serverUrl}/Items/shared-movie/Download` }, undefined, {
       headers: getDownloadHeaders("t"),
       quality: "original",
       identity: C
@@ -190,12 +196,15 @@ describe("DownloadManager — account/server isolation and lifecycle", () => {
   });
 
   it("deleting account A's download never deletes account B's file", async () => {
+    restoreSessionMock.mockResolvedValue(sessionFor(A));
     const managerA = new DownloadManager();
     await managerA.startDownload(itemFor("same-item"), undefined, {
       headers: getDownloadHeaders("t"),
       quality: "original",
       identity: A
     });
+    await settle();
+    restoreSessionMock.mockResolvedValue(sessionFor(B));
     const managerB = new DownloadManager();
     await managerB.startDownload(itemFor("same-item"), undefined, {
       headers: getDownloadHeaders("t"),
@@ -216,7 +225,7 @@ describe("DownloadManager — account/server isolation and lifecycle", () => {
 
   it("rebuilds the request with the refreshed token after a 401 on a fresh download (BLK-03)", async () => {
     // The secure session yields a NEW token once refreshed.
-    restoreSessionMock.mockResolvedValue(sessionFor(A, "fresh-token"));
+    restoreSessionMock.mockResolvedValueOnce(sessionFor(A, "stale-token")).mockResolvedValue(sessionFor(A, "fresh-token"));
 
     const manager = new DownloadManager();
     await manager.startDownload(itemFor("refresh-movie"), undefined, {

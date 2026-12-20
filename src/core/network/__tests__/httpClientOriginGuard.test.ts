@@ -157,3 +157,39 @@ describe("HttpClient — same-origin credential guard", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
+
+describe("HttpClient — authenticated redirects", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = originalFetch; });
+
+  it.each([301, 302, 303, 307, 308])("refuses HTTP %i without following or retrying", async (status) => {
+    const mock = jest.fn().mockResolvedValue({
+      status, ok: false, headers: new Headers({ Location: "https://foreign.example/collect" })
+    });
+    globalThis.fetch = mock;
+    const client = new HttpClient({ baseUrl: BASE, defaultRetries: 2 });
+    await expect(client.get("/System/Info", {
+      headers: new Headers({ "X-Emby-Token": "test" }),
+      redirect: "follow"
+    })).rejects.toThrow(SecurityError);
+    expect(mock).toHaveBeenCalledTimes(1);
+    expect(mock.mock.calls[0][1]).toMatchObject({ redirect: "manual", credentials: "omit" });
+  });
+
+  it("detects tuple credential headers before issuing a request", async () => {
+    globalThis.fetch = okFetch();
+    const client = new HttpClient({ baseUrl: BASE });
+    await expect(client.get("https://foreign.example/collect", {
+      headers: [["X-Emby-Authorization", "test"]]
+    })).rejects.toThrow(SecurityError);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+
+  it("preserves caller redirect policy when there are no credentials", async () => {
+    const mock = okFetch();
+    globalThis.fetch = mock;
+    const client = new HttpClient({ baseUrl: BASE });
+    await client.get("/System/Info/Public", { redirect: "follow" });
+    expect(mock.mock.calls[0][1].redirect).toBe("follow");
+  });
+});

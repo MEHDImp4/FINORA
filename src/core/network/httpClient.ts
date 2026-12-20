@@ -1,3 +1,5 @@
+import { fetch as expoFetch } from "expo/fetch";
+import { carriesCredentialHeaders, hasCredentialQuery, httpOrigin, sameHttpOrigin } from "./credentialOrigin";
 import {
   NetworkError,
   AuthenticationError,
@@ -26,15 +28,6 @@ export interface HttpClientConfig {
   defaultTimeoutMs?: number;
   defaultRetries?: number;
 }
-
-/** Headers that carry a Jellyfin credential and must never leave the server origin. */
-const CREDENTIAL_HEADERS = [
-  "authorization",
-  "x-emby-token",
-  "x-emby-authorization",
-  "x-mediabrowser-token",
-  "cookie"
-];
 
 export class HttpClient {
   private baseUrl: string;
@@ -65,40 +58,12 @@ export class HttpClient {
     delete this.defaultHeaders[key];
   }
 
-  private static originOf(value: string): string | null {
-    if (!value) return null;
-    try {
-      return new URL(value).origin;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Central credential-leak boundary.
-   *
-   * A request carrying an Authorization / X-Emby-Token / Cookie header may only
-   * target the origin configured as `baseUrl`. An absolute endpoint pointing
-   * somewhere else would otherwise forward the Jellyfin token to a third party.
-   *
-   * An empty `baseUrl` (no trusted origin known) is deny-by-default, and a
-   * request without credential headers may still target any URL.
-   */
-  private assertSameOriginIfAuthenticated(url: string, headers: Record<string, string>): void {
-    const carriesCredentials = Object.keys(headers).some((key) =>
-      CREDENTIAL_HEADERS.includes(key.toLowerCase())
-    );
-    if (!carriesCredentials) return;
-
-    const targetOrigin = HttpClient.originOf(url);
-    const trustedOrigin = HttpClient.originOf(this.baseUrl);
-
-    if (!targetOrigin || !trustedOrigin || targetOrigin !== trustedOrigin) {
+  /** Validate the target before sending any credentials (including URL tokens). */
+  private assertSameOriginIfAuthenticated(url: string, authenticated: boolean): void {
+    if (authenticated && !sameHttpOrigin(url, this.baseUrl)) {
       throw new SecurityError(
-        `Cross-origin authenticated request blocked. Target origin "${
-          targetOrigin ?? "unknown"
-        }" is not the configured origin "${trustedOrigin ?? "unknown"}".`,
-        targetOrigin ?? undefined
+        "Cross-origin authenticated request blocked. Target origin is not the configured origin.",
+        httpOrigin(url) ?? undefined
       );
     }
   }
@@ -145,13 +110,20 @@ export class HttpClient {
     }
 
     const url = this.buildUrl(endpoint, params);
-    const headers: Record<string, string> = {
-      ...this.defaultHeaders,
-      ...(customHeaders as Record<string, string>)
-    };
+    const headers: Record<string, string> = { ...this.defaultHeaders };
+    // HeadersInit may be an object, Headers instance or tuple array. Normalize
+    // before checking credentials, otherwise the guard can miss header names.
+    if (customHeaders) {
+      new Headers(customHeaders).forEach((value, key) => {
+        for (const existing of Object.keys(headers)) {
+          if (existing.toLowerCase() === key) delete headers[existing];
+        }
+        headers[key] = value;
+      });
+    }
 
-    // Refuse before the retry loop so no fetch, timer or retry ever runs.
-    this.assertSameOriginIfAuthenticated(url, headers);
+    const authenticated = carriesCredentialHeaders(headers) || hasCredentialQuery(url);
+    this.assertSameOriginIfAuthenticated(url, authenticated);
 
     let attempt = 0;
     let lastError: Error | null = null;
@@ -167,13 +139,23 @@ export class HttpClient {
       try {
         logger.debug(`[HTTP] ${method} ${url}`, { headers });
 
-        const response = await fetch(url, {
+        // React Native global fetch historically ignores redirect mode. Expo's
+        // native fetch enforces manual redirects on both Android and iOS.
+        const response = await (authenticated ? expoFetch : fetch)(url, {
           ...fetchOptions,
           headers,
-          signal: controller.signal
+          signal: controller.signal,
+          ...(authenticated ? { redirect: "manual" as const, credentials: "omit" as const } : {})
         });
 
         clearTimeout(timer);
+
+        if (authenticated && (
+          response.type === "opaqueredirect" || response.redirected ||
+          (response.status >= 300 && response.status < 400 && response.status !== 304)
+        )) {
+          throw new SecurityError("Authenticated HTTP redirect blocked.");
+        }
 
         if (!response.ok) {
           const status = response.status;

@@ -440,6 +440,7 @@ describe("DownloadManager — true resume after process death", () => {
 
     // ---- Process #1: the user starts a download ---------------------------------
     fileSystem.__setDefaultFileSize(null); // nothing on disk yet → clean start
+    restoreSessionMock.mockResolvedValue(sessionFor({ token: "old-token" }));
     const first = new DownloadManager();
     await first.startDownload(item, undefined, {
       headers: getDownloadHeaders("old-token"),

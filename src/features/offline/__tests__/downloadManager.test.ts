@@ -98,7 +98,7 @@ describe("DownloadManager", () => {
         localPath: "finora_downloads/movie-retry.mp4"
       },
       undefined,
-      { headers: { "X-Emby-Token": "test-token" } }
+      {}
     );
 
     manager.markFailed("movie-retry", "Erreur réseau");

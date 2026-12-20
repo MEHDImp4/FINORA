@@ -1,6 +1,7 @@
 import { DownloadItem, DownloadStatus, OfflineMediaRecord } from "./types";
 import { offlineStorageService } from "./offlineStorage";
 import * as FileSystem from "expo-file-system/legacy";
+import { httpOrigin, sameHttpOrigin, carriesCredentialHeaders, hasCredentialQuery, isCredentialQueryParameter } from "../../core/network/credentialOrigin";
 import { logger } from "../../core/network/logger";
 import { notificationService } from "../../core/notifications/notificationService";
 import { isWifiConnected } from "../../core/network/networkStatusService";
@@ -26,8 +27,7 @@ import {
   DownloadAuthContext,
   DownloadIdentity,
   getDownloadAuthContext,
-  matchesDownloadIdentity,
-  normalizeServerUrl
+  matchesDownloadIdentity
 } from "./downloadAuthContext";
 import {
   DownloadScope,
@@ -161,13 +161,19 @@ function isTranscodedQuality(quality?: DownloadQuality): boolean {
 function stripTokensFromUrl(url: string): string {
   try {
     const parsed = new URL(url);
-    parsed.searchParams.delete("api_key");
-    parsed.searchParams.delete("ApiKey");
-    parsed.searchParams.delete("Token");
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    parsed.username = "";
+    parsed.password = "";
+    parsed.hash = "";
+    const credentialKeys: string[] = [];
+    parsed.searchParams.forEach((_value, key) => {
+      if (isCredentialQueryParameter(key)) credentialKeys.push(key);
+    });
+    credentialKeys.forEach((key) => parsed.searchParams.delete(key));
     return parsed.toString();
   } catch {
-    // URL parsing failed (e.g., relative path) — return as-is
-    return url;
+    // Malformed URLs must not persist potentially sensitive raw credentials.
+    return "";
   }
 }
 
@@ -1109,6 +1115,11 @@ export class DownloadManager {
     metadata?: Partial<OfflineMediaRecord>,
     options?: DownloadOptions
   ): Promise<DownloadItem> {
+    const existing = this.downloads.get(item.itemId);
+    if (existing && (existing.status === "downloading" || existing.status === "queued")) {
+      return existing;
+    }
+
     const identityScope: DownloadScope | null = options?.identity
       ? { serverId: options.identity.serverId, userId: options.identity.userId }
       : null;
@@ -1133,17 +1144,13 @@ export class DownloadManager {
       identity: options?.identity
     });
 
-    const existing = this.downloads.get(item.itemId);
-    if (existing && (existing.status === "downloading" || existing.status === "queued")) {
-      return existing;
-    }
 
     // A fresh attempt owns a fresh finalization/notification budget.
     this.finalizationInFlight.delete(item.itemId);
     this.completionNotified.delete(item.itemId);
 
     let localPath = item.localPath;
-    if (!localPath || !localPath.includes("://")) {
+    if (identityScope || !localPath || !localPath.includes("://")) {
       if (FileSystem.documentDirectory) {
         const pathScope = identityScope ?? this.activeScope;
         const absolute = `${FileSystem.documentDirectory}${buildDownloadRelativePath(
@@ -1155,8 +1162,11 @@ export class DownloadManager {
           await FileSystem.makeDirectoryAsync(directory, { intermediates: true });
           localPath = absolute;
         } catch {
-          // Fallback to provided path
+          // Never fall back to an arbitrary caller path for a scoped download.
+          if (identityScope) localPath = "";
         }
+      } else if (identityScope) {
+        localPath = "";
       }
     }
 
@@ -1318,12 +1328,9 @@ export class DownloadManager {
   /**
    * Resolves the URL + headers used for a transfer.
    *
-   * Fresh user-initiated downloads reuse the caller-provided headers. Restored
-   * downloads deliberately hold no headers — they are rebuilt here from the
-   * persisted metadata plus a FRESH session read from SecureStore. Tokens are
-   * never read from persisted storage.
-   *
-   * Returns null when the download cannot be authenticated.
+   * Credential-bearing requests must be bound to the authenticated server AND
+   * user. Caller headers are not a source of authority; regenerate them from
+   * the verified session, and never attach them to an arbitrary URL.
    */
   private async resolveRequest(
     itemId: string
@@ -1332,27 +1339,31 @@ export class DownloadManager {
     const item = this.downloads.get(itemId);
     if (!config || !item) return null;
 
-    const providedHeaders = config.options?.headers;
-    if (providedHeaders && Object.keys(providedHeaders).length > 0) {
+    const providedHeaders = config.options?.headers ?? {};
+    if (!httpOrigin(item.downloadUrl) || hasCredentialQuery(item.downloadUrl)) return null;
+
+    // Unauthenticated, fresh tasks may not receive any session credentials.
+    if (!config.identity) {
+      if (config.restored || carriesCredentialHeaders(providedHeaders)) return null;
       return { url: item.downloadUrl, headers: providedHeaders };
     }
 
-    const context = this.authContext || (this.authContext = await getDownloadAuthContext());
+    const context = this.authContext || await getDownloadAuthContext();
+    if (this.downloadConfigs.get(itemId) !== config || this.downloads.get(itemId) !== item) return null;
+    if (!context || !this.isIdentityCompatible(config, context)) return null;
+    this.authContext = context;
+    if (!httpOrigin(context.serverUrl)) return null;
 
-    if (!context) {
-      // A restored download cannot be authenticated without a session. A fresh
-      // download that simply omitted headers keeps its caller-provided URL.
-      return config.restored ? null : { url: item.downloadUrl, headers: {} };
-    }
-
-    if (config.identity && !this.isIdentityCompatible(config, context)) {
-      // Belongs to another server/account — never resume it with these credentials.
+    // A URL constructed before a verified LAN/WAN route switch may still use
+    // its original origin. It is safe only when rebuilt on the current route.
+    if (!sameHttpOrigin(item.downloadUrl, context.serverUrl) &&
+        !(config.quality && sameHttpOrigin(item.downloadUrl, config.identity.serverUrl))) {
       return null;
     }
-
     const url = config.quality
       ? buildDownloadUrl(context.serverUrl, item.itemId, context.accessToken, config.quality)
       : item.downloadUrl;
+    if (!sameHttpOrigin(url, context.serverUrl) || hasCredentialQuery(url)) return null;
 
     return { url, headers: getDownloadHeaders(context.accessToken) };
   }
@@ -1563,6 +1574,7 @@ export class DownloadManager {
     }
 
     const request = await this.resolveRequest(itemId);
+    if (this.downloadConfigs.get(itemId) !== config || this.downloads.get(itemId) !== downloadItem) return;
     if (!request) {
       // No usable Jellyfin session: keep the partial file and metadata so the
       // download can resume after signing back into the same server.
@@ -1650,6 +1662,7 @@ export class DownloadManager {
         downloadItem.progress = 0;
       }
 
+      if (this.downloadConfigs.get(itemId) !== config || this.downloads.get(itemId) !== downloadItem) return;
       const downloadResumable = FileSystem.createDownloadResumable(
         request.url,
         localPath,

@@ -4,6 +4,7 @@ module.exports = {
   testMatch: ["**/__tests__/**/*.test.[jt]s?(x)"],
   moduleNameMapper: {
     "^@/(.*)$": "<rootDir>/src/$1",
+    "^expo/fetch$": "<rootDir>/__mocks__/expo-fetch.js",
     "^expo-video$": "<rootDir>/__mocks__/expo-video.js",
     "^expo-file-system(.*)$": "<rootDir>/__mocks__/expo-file-system.js",
     "^expo-screen-orientation$": "<rootDir>/__mocks__/expo-screen-orientation.js",

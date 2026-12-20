@@ -34,19 +34,23 @@ export default function PlayerRoute() {
 
   useEffect(() => {
     let active = true;
+    setOfflineRecord(null);
+    setCheckingOffline(true);
+    const scope = session?.serverId && session?.userId
+      ? { serverId: session.serverId, userId: session.userId }
+      : undefined;
     if (rawId) {
       offlineStorageService
-        .getOfflineMedia(rawId)
+        .getOfflineMedia(rawId, scope)
         .then(async (record) => {
           if (!active) return;
           if (record) {
-            const resolvedUri = await offlineStorageService.resolveLocalUri(record);
-            if (resolvedUri) {
-              record.localPath = resolvedUri;
-            }
-            setOfflineRecord(record);
+            const resolvedUri = await offlineStorageService.resolveLocalUri(record, scope);
+            if (!active) return;
+            // Do not pass the original unverified path to the player on refusal.
+            if (resolvedUri) setOfflineRecord({ ...record, localPath: resolvedUri });
           }
-          setCheckingOffline(false);
+          if (active) setCheckingOffline(false);
         })
         .catch(() => {
           if (active) setCheckingOffline(false);
@@ -57,7 +61,7 @@ export default function PlayerRoute() {
     return () => {
       active = false;
     };
-  }, [rawId]);
+  }, [rawId, session?.serverId, session?.userId]);
 
   // A downloaded copy is a fallback, not a reason to force local playback while
   // an authenticated Jellyfin session is available. Online playback keeps the

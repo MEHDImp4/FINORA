@@ -66,7 +66,6 @@ describe("DownloadManager — original vs transcode resume policy", () => {
     fileSystem.__setFileSize(item.localPath, 200_000_000);
 
     await manager.startDownload(item, undefined, {
-      headers: { "X-Emby-Token": "test-token" },
       quality: "original"
     });
     await settle();
@@ -84,7 +83,6 @@ describe("DownloadManager — original vs transcode resume policy", () => {
       item,
       { totalTicks: 3600 * TICKS_PER_SECOND },
       {
-        headers: { "X-Emby-Token": "test-token" },
         quality: "720p"
       }
     );
@@ -107,7 +105,6 @@ describe("DownloadManager — original vs transcode resume policy", () => {
       item,
       { totalTicks: 3600 * TICKS_PER_SECOND },
       {
-        headers: { "X-Emby-Token": "test-token" },
         quality: "720p"
       }
     );
@@ -133,7 +130,6 @@ describe("DownloadManager — original vs transcode resume policy", () => {
       item,
       { totalTicks: 3600 * TICKS_PER_SECOND },
       {
-        headers: { "X-Emby-Token": "test-token" },
         quality: "720p"
       }
     );
@@ -199,7 +195,6 @@ describe("DownloadManager — original vs transcode resume policy", () => {
     fileSystem.__setFileSize(item.localPath, 250_000_000);
 
     await manager.startDownload(item, undefined, {
-      headers: { "X-Emby-Token": "test-token" },
       quality: "original"
     });
     await settle();
@@ -227,7 +222,6 @@ describe("DownloadManager — original vs transcode resume policy", () => {
       item,
       { totalTicks: 1800 * TICKS_PER_SECOND },
       {
-        headers: { "X-Emby-Token": "test-token" },
         quality: "720p"
       }
     );
