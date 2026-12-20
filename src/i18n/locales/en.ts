@@ -262,6 +262,8 @@ export const en: Translations = {
     percentWatched: "{percent}% watched",
     playOfflineTitle: "Play offline {title}",
     deleteEpisodeTitle: "Delete {title}",
+    deleteFailedTitle: "Deletion incomplete",
+    deleteFailedDesc: "Some files could not be safely removed. Please try again.",
     deleteDownloadConfirmTitle: "Delete download?",
     deleteDownloadConfirmDesc: "« {title} » will be removed from this device.",
     deleteSeriesConfirmTitle: "Delete downloaded series?",

@@ -113,7 +113,7 @@ describe("OfflineStorageService", () => {
       itemId: "item-del",
       title: "Delete Me",
       type: "Movie",
-      localPath: "finora_downloads/delete.mp4",
+      localPath: "finora_downloads/server-test/user-test/item-del.mp4",
       fileSizeBytes: 5000000,
       totalTicks: 10000000,
       playbackPositionTicks: 0,

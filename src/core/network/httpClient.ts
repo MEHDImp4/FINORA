@@ -131,24 +131,32 @@ export class HttpClient {
     while (attempt <= effectiveRetries) {
       attempt++;
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      if (typeof (timer as any)?.unref === "function") {
-        (timer as any).unref();
-      }
+      let timer: ReturnType<typeof setTimeout>;
+      const timeoutError = new NetworkError(`Request timed out after ${timeoutMs}ms`, {
+        endpoint: url, isTimeout: true
+      });
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(timeoutError);
+          controller.abort();
+        }, timeoutMs);
+      });
+      // Race every asynchronous read against the SAME per-attempt deadline,
+      // even when a transport does not honor AbortSignal during body reads.
+      const withinDeadline = <R>(operation: Promise<R>): Promise<R> =>
+        Promise.race([operation, deadline]);
 
       try {
         logger.debug(`[HTTP] ${method} ${url}`, { headers });
 
         // React Native global fetch historically ignores redirect mode. Expo's
         // native fetch enforces manual redirects on both Android and iOS.
-        const response = await (authenticated ? expoFetch : fetch)(url, {
+        const response = await withinDeadline((authenticated ? expoFetch : fetch)(url, {
           ...fetchOptions,
           headers,
           signal: controller.signal,
           ...(authenticated ? { redirect: "manual" as const, credentials: "omit" as const } : {})
-        });
-
-        clearTimeout(timer);
+        }));
 
         if (authenticated && (
           response.type === "opaqueredirect" || response.redirected ||
@@ -162,13 +170,14 @@ export class HttpClient {
           let rawText = "";
           let errorBody: unknown;
           try {
-            rawText = await response.text();
+            rawText = await withinDeadline(response.text());
             try {
               errorBody = JSON.parse(rawText);
             } catch {
               errorBody = rawText;
             }
-          } catch {
+          } catch (error) {
+            if (error === timeoutError || controller.signal.aborted) throw timeoutError;
             errorBody = "Failed to read response body";
           }
 
@@ -180,6 +189,7 @@ export class HttpClient {
 
           if (status === 503 || status === 502 || status === 504) {
             if (attempt <= effectiveRetries) {
+              clearTimeout(timer!);
               const delay = Math.min(1000 * Math.pow(2, attempt - 1), 5000);
               await new Promise((r) => setTimeout(r, delay));
               continue;
@@ -210,16 +220,16 @@ export class HttpClient {
           return {} as T;
         }
 
-        const data = (await response.json()) as T;
+        const data = (await withinDeadline(response.json())) as T;
         return data;
       } catch (err: unknown) {
-        clearTimeout(timer);
+        clearTimeout(timer!);
 
         if (err instanceof FinoraError) {
           throw err;
         }
 
-        const isAbort = (err as Error)?.name === "AbortError";
+        const isAbort = controller.signal.aborted || (err as Error)?.name === "AbortError";
         if (isAbort) {
           throw new NetworkError(`Request timed out after ${timeoutMs}ms`, {
             endpoint: url,
@@ -234,6 +244,8 @@ export class HttpClient {
           await new Promise((r) => setTimeout(r, delay));
           continue;
         }
+      } finally {
+        clearTimeout(timer!);
       }
     }
 
