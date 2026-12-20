@@ -262,6 +262,8 @@ export const fr: Translations = {
     percentWatched: "{percent}% vu",
     playOfflineTitle: "Lire hors-ligne {title}",
     deleteEpisodeTitle: "Supprimer {title}",
+    deleteFailedTitle: "Suppression incomplète",
+    deleteFailedDesc: "Certains fichiers n’ont pas pu être supprimés en toute sécurité. Réessayez.",
     deleteDownloadConfirmTitle: "Supprimer le téléchargement ?",
     deleteDownloadConfirmDesc: "« {title} » sera supprimé de cet appareil.",
     deleteSeriesConfirmTitle: "Supprimer la série téléchargée ?",

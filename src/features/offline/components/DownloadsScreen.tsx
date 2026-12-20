@@ -66,7 +66,9 @@ export function DownloadsScreen({ onPlayItem }: DownloadsScreenProps) {
   const [selectedSeriesKey, setSelectedSeriesKey] = useState<string | null>(null);
 
   const loadData = useCallback(async () => {
-    await offlineStorageService.cleanupExpiredWatchedMedia(48);
+    // A failed automatic cleanup must not prevent the user from seeing
+    // the retained records and retrying their deletion.
+    await offlineStorageService.cleanupExpiredWatchedMedia(48).catch(() => {});
     const verified = await offlineStorageService.getVerifiedOfflineMedia();
     setOfflineItems(verified.items);
     setTotalPhysicalStorage(verified.totalPhysicalBytes);
@@ -116,8 +118,13 @@ export function DownloadsScreen({ onPlayItem }: DownloadsScreenProps) {
             text: t("common.delete"),
             style: "destructive",
             onPress: async () => {
-              await offlineStorageService.deleteOfflineMedia(record.itemId);
-              await loadData();
+              try {
+                await offlineStorageService.deleteOfflineMedia(record.itemId);
+              } catch {
+                Alert.alert(t("downloads.deleteFailedTitle"), t("downloads.deleteFailedDesc"));
+              } finally {
+                await loadData();
+              }
             }
           }
         ]
@@ -138,9 +145,14 @@ export function DownloadsScreen({ onPlayItem }: DownloadsScreenProps) {
             text: t("downloads.deleteAll"),
             style: "destructive",
             onPress: async () => {
-              await offlineStorageService.deleteSeriesOfflineMedia(seriesIdOrName);
-              setSelectedSeriesKey(null);
-              await loadData();
+              try {
+                await offlineStorageService.deleteSeriesOfflineMedia(seriesIdOrName);
+                setSelectedSeriesKey(null);
+              } catch {
+                Alert.alert(t("downloads.deleteFailedTitle"), t("downloads.deleteFailedDesc"));
+              } finally {
+                await loadData();
+              }
             }
           }
         ]
@@ -150,10 +162,15 @@ export function DownloadsScreen({ onPlayItem }: DownloadsScreenProps) {
   );
 
   const handleCleanOrphans = useCallback(async () => {
-    hapticService.notificationSuccess();
-    await offlineStorageService.cleanupOrphanMedia();
-    await loadData();
-  }, [loadData]);
+    try {
+      await offlineStorageService.cleanupOrphanMedia();
+      hapticService.notificationSuccess();
+    } catch {
+      Alert.alert(t("downloads.deleteFailedTitle"), t("downloads.deleteFailedDesc"));
+    } finally {
+      await loadData();
+    }
+  }, [loadData, t]);
 
   const handleRetry = useCallback(async (itemId: string) => {
     hapticService.impactMedium();

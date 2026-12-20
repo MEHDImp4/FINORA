@@ -1,7 +1,7 @@
 import { DownloadItem, DownloadStatus, OfflineMediaRecord } from "./types";
 import { offlineStorageService } from "./offlineStorage";
 import * as FileSystem from "expo-file-system/legacy";
-import { httpOrigin, sameHttpOrigin, carriesCredentialHeaders, hasCredentialQuery, isCredentialQueryParameter } from "../../core/network/credentialOrigin";
+import { httpOrigin, sameHttpOrigin, carriesCredentialHeaders, hasCredentialQuery } from "../../core/network/credentialOrigin";
 import { logger } from "../../core/network/logger";
 import { notificationService } from "../../core/notifications/notificationService";
 import { isWifiConnected } from "../../core/network/networkStatusService";
@@ -39,100 +39,24 @@ import {
   startDownloadForeground,
   stopDownloadForeground
 } from "../../core/notifications/foregroundDownloadService";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import {
+  DownloadQueuePersistence, DownloadOptions, StoredDownloadTask, PersistedDownloadEntry,
+  DOWNLOAD_QUEUE_STORAGE_KEY, getScopedDownloadQueueKey
+} from "./downloadQueuePersistence";
+
+// Public compatibility exports: existing callers need not change imports.
+export {
+  DOWNLOAD_QUEUE_STORAGE_KEY, DOWNLOAD_QUEUE_ORDER_STORAGE_KEY,
+  getScopedDownloadQueueKey, getScopedDownloadOrderKey
+} from "./downloadQueuePersistence";
+export type { DownloadOptions, PersistedDownloadEntry } from "./downloadQueuePersistence";
 
 /** Structural subset of expo-file-system's download result we care about. */
 type DownloadResultLike = { uri?: string; status?: number };
 
 export type DownloadListener = (downloads: DownloadItem[]) => void;
 
-export interface DownloadOptions {
-  headers?: Record<string, string>;
-  /** Jellyfin quality profile used to build the URL. Persisted so it can be rebuilt. */
-  quality?: DownloadQuality;
-  /** Non-sensitive Jellyfin identity, so the download stays bound to its server/user. */
-  identity?: DownloadIdentity;
-}
-
-interface StoredDownloadTask {
-  item: Omit<
-    DownloadItem,
-    "status" | "progress" | "bytesDownloaded" | "totalBytes" | "startedAt"
-  >;
-  metadata?: Partial<OfflineMediaRecord>;
-  options?: DownloadOptions;
-  /** Jellyfin quality profile, needed to rebuild the download URL after a restart. */
-  quality?: DownloadQuality;
-  /** Non-sensitive Jellyfin identity this download belongs to. */
-  identity?: DownloadIdentity;
-  /** True when this task was rebuilt from persisted state, so a fresh session is required. */
-  restored?: boolean;
-}
-
-/**
- * Persisted snapshot of a download, stored in AsyncStorage.
- *
- * SECURITY: no credential may ever be added to this shape. Access tokens,
- * API keys, passwords, Authorization / X-Emby-Token headers and iOS
- * NSURLSession resume blobs (which embed request headers) must NOT be persisted
- * — they are re-obtained from the secure session at resume time.
- */
-export interface PersistedDownloadEntry {
-  itemId: string;
-  title: string;
-  type: "Movie" | "Episode";
-  year?: number;
-  /** Download URL WITHOUT authentication tokens. Tokens are injected from secure session on resume. */
-  downloadUrl: string;
-  localPath: string;
-  status: DownloadStatus;
-  progress: number;
-  bytesDownloaded: number;
-  totalBytes: number;
-  error?: string;
-  startedAt: number;
-  completedAt?: number;
-  seriesId?: string;
-  seriesName?: string;
-  seriesPosterPath?: string;
-  seasonIndex?: number;
-  episodeIndex?: number;
-  posterPath?: string;
-  posterLocalPath?: string;
-  /** Non-sensitive: the Jellyfin quality profile used to build the request. */
-  quality?: DownloadQuality;
-  /** Non-sensitive: the Jellyfin server this download belongs to. */
-  serverId?: string;
-  /** Non-sensitive: the Jellyfin user this download belongs to. */
-  userId?: string;
-  /** Non-sensitive: the Jellyfin server URL this download belongs to. */
-  serverUrl?: string;
-  /** Non-sensitive: byte offset already present in the partial file (Android resume offset). */
-  resumeOffset?: number;
-  /** Non-sensitive: duration-based size estimate for transcoded downloads. */
-  expectedBytes?: number;
-  metadata?: Partial<OfflineMediaRecord>;
-}
-
 export const MAX_CONCURRENT_DOWNLOADS = 3;
-
-/**
- * Legacy global keys. They are read once for migration only; every write for an
- * identified download now goes to a per-(server,user) scoped key so one account
- * can never observe another account's queue.
- */
-export const DOWNLOAD_QUEUE_STORAGE_KEY = "@finora_download_queue";
-export const DOWNLOAD_QUEUE_ORDER_STORAGE_KEY = "@finora_download_order";
-
-/** Per-scope queue key, so queues are never shared between accounts. */
-export function getScopedDownloadQueueKey(scope: DownloadScope): string {
-  return `${DOWNLOAD_QUEUE_STORAGE_KEY}:${getDownloadScopeKey(scope)}`;
-}
-
-/** Per-scope FIFO order key. */
-export function getScopedDownloadOrderKey(scope: DownloadScope): string {
-  return `${DOWNLOAD_QUEUE_ORDER_STORAGE_KEY}:${getDownloadScopeKey(scope)}`;
-}
 
 /** Controlled, recoverable failure used when no usable Jellyfin session exists. */
 export const AUTH_REQUIRED_ERROR = "AUTH_REQUIRED";
@@ -155,29 +79,6 @@ function isTranscodedQuality(quality?: DownloadQuality): boolean {
 }
 
 /**
- * Strips authentication tokens from a URL query string.
- * Tokens must come from the live secure session, never from persisted storage.
- */
-function stripTokensFromUrl(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    parsed.username = "";
-    parsed.password = "";
-    parsed.hash = "";
-    const credentialKeys: string[] = [];
-    parsed.searchParams.forEach((_value, key) => {
-      if (isCredentialQueryParameter(key)) credentialKeys.push(key);
-    });
-    credentialKeys.forEach((key) => parsed.searchParams.delete(key));
-    return parsed.toString();
-  } catch {
-    // Malformed URLs must not persist potentially sensitive raw credentials.
-    return "";
-  }
-}
-
-/**
  * DownloadManager coordinates media downloads, progress tracking,
  * queue scheduling with concurrency limitation (max 3), pausing,
  * resuming, retry, and cancellation with safe file system operations.
@@ -188,6 +89,7 @@ function stripTokensFromUrl(url: string): string {
  * authenticated session at resume time.
  */
 export class DownloadManager {
+  private readonly persistence = new DownloadQueuePersistence();
   private downloads: Map<string, DownloadItem> = new Map();
   private queue: string[] = [];
   private listeners: Set<DownloadListener> = new Set();
@@ -266,72 +168,11 @@ export class DownloadManager {
     }
   }
 
-  /**
-   * Serializes and writes the current download state to AsyncStorage.
-   *
-   * INVARIANT: an item may only be absent from this snapshot if it is
-   * authoritatively `completed` (committed by `completeDownload`) or
-   * `canceled`. Every other state — including `downloading` and `finalizing` —
-   * MUST be persisted, so a process death can never silently drop pending work.
-   * Tokens are stripped from URLs before persistence.
-   */
   private async persistQueue(): Promise<void> {
-    try {
-      const entries: PersistedDownloadEntry[] = [];
-
-      const scope =
-        this.activeScope ??
-        (this.authContext
-          ? { serverId: this.authContext.serverId, userId: this.authContext.userId }
-          : null);
-      const queueKey = scope ? getScopedDownloadQueueKey(scope) : DOWNLOAD_QUEUE_STORAGE_KEY;
-      const orderKey = scope
-        ? getScopedDownloadOrderKey(scope)
-        : DOWNLOAD_QUEUE_ORDER_STORAGE_KEY;
-
-      for (const [itemId, item] of this.downloads.entries()) {
-        // Skip completed and canceled — they don't need restoration
-        if (item.status === "completed" || item.status === "canceled") continue;
-
-        const config = this.downloadConfigs.get(itemId);
-
-        entries.push({
-          itemId: item.itemId,
-          title: item.title,
-          type: item.type,
-          year: item.year,
-          // Strip tokens — they are re-injected from live session on resume
-          downloadUrl: stripTokensFromUrl(item.downloadUrl),
-          localPath: item.localPath,
-          status: item.status,
-          progress: item.progress,
-          bytesDownloaded: item.bytesDownloaded,
-          totalBytes: item.totalBytes,
-          error: item.error,
-          startedAt: item.startedAt,
-          completedAt: item.completedAt,
-          seriesId: item.seriesId,
-          seriesName: item.seriesName,
-          seriesPosterPath: item.seriesPosterPath,
-          seasonIndex: item.seasonIndex,
-          episodeIndex: item.episodeIndex,
-          posterPath: item.posterPath,
-          posterLocalPath: item.posterLocalPath,
-          quality: config?.quality,
-          serverId: config?.identity?.serverId ?? scope?.serverId,
-          userId: config?.identity?.userId ?? scope?.userId,
-          serverUrl: config?.identity?.serverUrl,
-          resumeOffset: this.resumeOffsets.get(itemId),
-          expectedBytes: item.expectedBytes,
-          metadata: config?.metadata
-        });
-      }
-
-      await AsyncStorage.setItem(queueKey, JSON.stringify(entries));
-      await AsyncStorage.setItem(orderKey, JSON.stringify(this.queue.slice()));
-    } catch (err: any) {
-      logger.warn("[DownloadManager] Failed to persist queue:", err?.message ?? err);
-    }
+    const scope = this.activeScope ?? (this.authContext
+      ? { serverId: this.authContext.serverId, userId: this.authContext.userId }
+      : null);
+    await this.persistence.write(scope, this.downloads, this.downloadConfigs, this.resumeOffsets, this.queue);
   }
 
   /**
@@ -398,67 +239,6 @@ export class DownloadManager {
     );
   }
 
-
-  /**
-   * Reads the persisted queue order (FIFO position of queued item ids).
-   * Tolerant of missing/corrupt data — order then falls back to file order.
-   */
-  private async readPersistedQueueOrder(scope?: DownloadScope | null): Promise<string[]> {
-    const keys = scope
-      ? [getScopedDownloadOrderKey(scope), DOWNLOAD_QUEUE_ORDER_STORAGE_KEY]
-      : [DOWNLOAD_QUEUE_ORDER_STORAGE_KEY];
-
-    for (const key of keys) {
-      try {
-        const raw = await AsyncStorage.getItem(key);
-        if (typeof raw !== "string") continue;
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          return parsed.filter((id) => typeof id === "string");
-        }
-      } catch {
-        // Try the next key
-      }
-    }
-    return [];
-  }
-
-  /** Parses a persisted queue payload, returning null when it is absent/corrupt. */
-  private parsePersistedEntries(raw: string | null): PersistedDownloadEntry[] | null {
-    if (typeof raw !== "string") return null;
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? (parsed as PersistedDownloadEntry[]) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /**
-   * Removes entries owned by `scope` from the legacy global queue after they
-   * have been migrated to the scoped key. Entries belonging to other accounts
-   * are left untouched so they can be migrated when that account signs in.
-   */
-  private async removeMigratedLegacyEntries(scope: DownloadScope): Promise<void> {
-    try {
-      const legacy = this.parsePersistedEntries(
-        await AsyncStorage.getItem(DOWNLOAD_QUEUE_STORAGE_KEY)
-      );
-      if (!legacy) return;
-
-      const remaining = legacy.filter(
-        (entry) => !(entry.serverId === scope.serverId && entry.userId === scope.userId)
-      );
-
-      if (remaining.length === 0) {
-        await AsyncStorage.removeItem(DOWNLOAD_QUEUE_STORAGE_KEY);
-      } else if (remaining.length !== legacy.length) {
-        await AsyncStorage.setItem(DOWNLOAD_QUEUE_STORAGE_KEY, JSON.stringify(remaining));
-      }
-    } catch {
-      // Migration cleanup is best effort; the scoped copy is already written.
-    }
-  }
 
   /** Real size of a local file, or 0 when it is missing/unreadable. */
   private async getExistingFileSize(path: string): Promise<number> {
@@ -648,12 +428,12 @@ export class DownloadManager {
       let usedLegacyKey = false;
 
       if (scopedKey) {
-        entries = this.parsePersistedEntries(await AsyncStorage.getItem(scopedKey));
+        entries = await this.persistence.readEntries(scopedKey);
       }
 
       if (!entries || entries.length === 0) {
         entries =
-          this.parsePersistedEntries(await AsyncStorage.getItem(DOWNLOAD_QUEUE_STORAGE_KEY)) ?? [];
+          (await this.persistence.readEntries(DOWNLOAD_QUEUE_STORAGE_KEY)) ?? [];
         usedLegacyKey = true;
 
         // A legacy/global entry may only be adopted when it proves it belongs to
@@ -672,7 +452,7 @@ export class DownloadManager {
 
       if (effectiveScope) this.activeScope = effectiveScope;
 
-      const persistedOrder = await this.readPersistedQueueOrder(effectiveScope ?? null);
+      const persistedOrder = await this.persistence.readOrder(effectiveScope ?? null);
       let restoredCount = 0;
 
       for (const entry of entries) {
@@ -853,7 +633,7 @@ export class DownloadManager {
           // Persist the migrated entries to the scoped key and remove only this
           // account's entries from the legacy global queue.
           await this.persistQueue();
-          await this.removeMigratedLegacyEntries(effectiveScope);
+          await this.persistence.removeMigratedLegacyEntries(effectiveScope);
         }
 
         this.notify();

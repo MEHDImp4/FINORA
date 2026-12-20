@@ -52,6 +52,32 @@ function parseArray<T>(raw: string | null): T[] {
 }
 
 export class OfflineStorageService {
+  /** Serialize catalog mutations across service instances for the same account. */
+  private static catalogMutations = new Map<string, Promise<unknown>>();
+
+  private async withCatalogMutation<T>(scope: OfflineStorageScope, work: () => Promise<T>): Promise<T> {
+    const key = getScopedOfflineCatalogKey(scope);
+    const previous = OfflineStorageService.catalogMutations.get(key) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(work);
+    OfflineStorageService.catalogMutations.set(key, current);
+    try {
+      return await current;
+    } finally {
+      if (OfflineStorageService.catalogMutations.get(key) === current) {
+        OfflineStorageService.catalogMutations.delete(key);
+      }
+    }
+  }
+
+  private async readCatalogForMutation(scope: OfflineStorageScope): Promise<OfflineMediaRecord[]> {
+    await this.migrateLegacyIfSafe(scope);
+    const raw = await AsyncStorage.getItem(getScopedOfflineCatalogKey(scope));
+    if (raw === null) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) throw new Error("Invalid offline catalog");
+    return parsed as OfflineMediaRecord[];
+  }
+
   private fixedScope?: OfflineStorageScope;
   private migrationCheckedScopes = new Set<string>();
 
@@ -216,15 +242,12 @@ export class OfflineStorageService {
   ): Promise<void> {
     const resolved = await this.resolveScope(scope, record.itemId);
     if (!resolved) return;
-    await this.migrateLegacyIfSafe(resolved);
-
-    const all = await this.getAllOfflineMedia(resolved);
-    const filtered = all.filter((item) => item.itemId !== record.itemId);
-    filtered.push(record);
-    await AsyncStorage.setItem(
-      getScopedOfflineCatalogKey(resolved),
-      JSON.stringify(filtered)
-    );
+    await this.withCatalogMutation(resolved, async () => {
+      const all = await this.readCatalogForMutation(resolved);
+      const filtered = all.filter((item) => item.itemId !== record.itemId);
+      filtered.push(record);
+      await AsyncStorage.setItem(getScopedOfflineCatalogKey(resolved), JSON.stringify(filtered));
+    });
   }
 
   /**
@@ -252,76 +275,89 @@ export class OfflineStorageService {
     }
   }
 
-  /**
-   * Deletes an offline media record and cleans up physical file for the active account.
-   */
-  public async deleteOfflineMedia(
-    itemId: string,
-    scope?: OfflineStorageScope
-  ): Promise<void> {
-    const resolved = await this.resolveScope(scope);
-    if (!resolved) return;
-
-    const all = await this.getAllOfflineMedia(resolved);
-    const item = all.find((i) => i.itemId === itemId);
-    const filtered = all.filter((i) => i.itemId !== itemId);
-    await AsyncStorage.setItem(
-      getScopedOfflineCatalogKey(resolved),
-      JSON.stringify(filtered)
-    );
-    const localUri = item ? await this.resolveLocalUri(item, resolved) : null;
-    if (localUri && typeof FileSystem.deleteAsync === "function") {
-      try {
-        await FileSystem.deleteAsync(localUri, { idempotent: true });
-      } catch {
-        // Safe deletion
-      }
-    }
-    if (item?.posterLocalPath && typeof FileSystem.deleteAsync === "function") {
-      try {
-        await FileSystem.deleteAsync(item.posterLocalPath, { idempotent: true });
-      } catch {
-        // Safe deletion
-      }
-    }
+  /** Return the trusted current-sandbox path without touching the filesystem. */
+  private scopedMediaPath(record: OfflineMediaRecord, scope: OfflineStorageScope): string | null {
+    if (!record?.localPath || !record.itemId || !FileSystem.documentDirectory) return null;
+    const relative = buildDownloadRelativePath(scope, record.itemId);
+    return this.matchesRelativePath(record.localPath, relative)
+      ? `${FileSystem.documentDirectory}${relative}` : null;
   }
 
-  /**
-   * Deletes all downloaded episodes for a series from the active account only.
-   */
+  private matchesRelativePath(stored: string, relative: string): boolean {
+    return stored === relative || (stored.startsWith("file:///") && stored.endsWith(`/${relative}`));
+  }
+
+  /** Never delete directories; a storage read failure is not proof of absence. */
+  private async deleteFileIfPresent(path: string): Promise<void> {
+    const info = await FileSystem.getInfoAsync(path);
+    if (!info.exists) return;
+    if (info.isDirectory) throw new Error("Refusing to delete a directory");
+    await FileSystem.deleteAsync(path, { idempotent: true });
+  }
+
+  private async deleteRecordFiles(record: OfflineMediaRecord, scope: OfflineStorageScope): Promise<void> {
+    const localUri = this.scopedMediaPath(record, scope);
+    if (!localUri) throw new Error("Offline file ownership cannot be verified");
+
+    // No current writer produces local posters. Only an item-specific image
+    // in the same account namespace is safe to remove, never an arbitrary URI.
+    let posterUri: string | undefined;
+    if (record.posterLocalPath) {
+      const base = buildDownloadRelativePath(scope, record.itemId).slice(0, -4);
+      const relative = ["jpg", "jpeg", "png", "webp"].map(ext => `${base}.${ext}`)
+        .find(path => this.matchesRelativePath(record.posterLocalPath!, path));
+      if (!relative) throw new Error("Offline poster ownership cannot be verified");
+      posterUri = `${FileSystem.documentDirectory}${relative}`;
+    }
+
+    if (posterUri) await this.deleteFileIfPresent(posterUri);
+    await this.deleteFileIfPresent(localUri);
+  }
+
+  /** Remove metadata only after the owned files are gone. Failed entries stay
+   * in the catalog for retry; successful entries in a batch are committed. */
+  private async deleteMatching(
+    scope: OfflineStorageScope,
+    predicate: (record: OfflineMediaRecord) => boolean
+  ): Promise<{ deleted: string[]; failed: string[] }> {
+    return this.withCatalogMutation(scope, async () => {
+      const all = await this.readCatalogForMutation(scope);
+      const deleted: string[] = [];
+      const failed: string[] = [];
+      const remaining: OfflineMediaRecord[] = [];
+      for (const record of all) {
+        if (!predicate(record)) {
+          remaining.push(record);
+          continue;
+        }
+        try {
+          await this.deleteRecordFiles(record, scope);
+          deleted.push(record.itemId);
+        } catch {
+          failed.push(record.itemId);
+          remaining.push(record);
+        }
+      }
+      if (deleted.length > 0) {
+        await AsyncStorage.setItem(getScopedOfflineCatalogKey(scope), JSON.stringify(remaining));
+      }
+      return { deleted, failed };
+    });
+  }
+
+  public async deleteOfflineMedia(itemId: string, scope?: OfflineStorageScope): Promise<void> {
+    const resolved = await this.resolveScope(scope);
+    if (!resolved) return;
+    const { failed } = await this.deleteMatching(resolved, item => item.itemId === itemId);
+    if (failed.length) throw new Error("Offline file deletion failed; catalog retained");
+  }
+
   public async deleteSeriesOfflineMedia(seriesIdOrName: string): Promise<void> {
     const scope = await this.resolveScope();
     if (!scope) return;
-
-    const all = await this.getAllOfflineMedia(scope);
-    const seriesEpisodes = all.filter(
-      (i) => i.seriesId === seriesIdOrName || (i.seriesName && i.seriesName === seriesIdOrName)
-    );
-    const remaining = all.filter(
-      (i) => i.seriesId !== seriesIdOrName && (!i.seriesName || i.seriesName !== seriesIdOrName)
-    );
-    await AsyncStorage.setItem(
-      getScopedOfflineCatalogKey(scope),
-      JSON.stringify(remaining)
-    );
-
-    for (const ep of seriesEpisodes) {
-      const localUri = await this.resolveLocalUri(ep, scope);
-      if (localUri && typeof FileSystem.deleteAsync === "function") {
-        try {
-          await FileSystem.deleteAsync(localUri, { idempotent: true });
-        } catch {
-          // Safe deletion
-        }
-      }
-      if (ep.posterLocalPath && typeof FileSystem.deleteAsync === "function") {
-        try {
-          await FileSystem.deleteAsync(ep.posterLocalPath, { idempotent: true });
-        } catch {
-          // Safe deletion
-        }
-      }
-    }
+    const { failed } = await this.deleteMatching(scope,
+      item => item.seriesId === seriesIdOrName || item.seriesName === seriesIdOrName);
+    if (failed.length) throw new Error("Some offline files could not be deleted; catalog retained");
   }
 
   /**
@@ -369,45 +405,10 @@ export class OfflineStorageService {
     const scope = await this.resolveScope();
     if (!scope) return [];
 
-    const all = await this.getAllOfflineMedia(scope);
-    const now = Date.now();
-    const retentionMs = retentionHours * 60 * 60 * 1000;
-    const expiredIds: string[] = [];
-    const remaining: OfflineMediaRecord[] = [];
-
-    for (const item of all) {
-      if (item.completedWatchedAt && now - item.completedWatchedAt >= retentionMs) {
-        expiredIds.push(item.itemId);
-
-        const localUri = await this.resolveLocalUri(item, scope);
-        if (localUri && typeof FileSystem.deleteAsync === "function") {
-          try {
-            await FileSystem.deleteAsync(localUri, { idempotent: true });
-          } catch {
-            // Safe deletion
-          }
-        }
-
-        if (item.posterLocalPath && typeof FileSystem.deleteAsync === "function") {
-          try {
-            await FileSystem.deleteAsync(item.posterLocalPath, { idempotent: true });
-          } catch {
-            // Safe deletion
-          }
-        }
-      } else {
-        remaining.push(item);
-      }
-    }
-
-    if (expiredIds.length > 0) {
-      await AsyncStorage.setItem(
-        getScopedOfflineCatalogKey(scope),
-        JSON.stringify(remaining)
-      );
-    }
-
-    return expiredIds;
+    const cutoff = Date.now() - retentionHours * 60 * 60 * 1000;
+    const { deleted } = await this.deleteMatching(scope, item =>
+      Boolean(item.completedWatchedAt && item.completedWatchedAt <= cutoff));
+    return deleted;
   }
 
   /**
@@ -753,32 +754,33 @@ export class OfflineStorageService {
     const scope = await this.resolveScope();
     if (!scope) return 0;
 
-    const all = await this.getAllOfflineMedia(scope);
-    const remaining: OfflineMediaRecord[] = [];
-    let orphanCount = 0;
-
-    for (const record of all) {
-      const relative = buildDownloadRelativePath(scope, record.itemId);
-      const isScoped = record.localPath === relative ||
-        (record.localPath?.startsWith("file:///") && record.localPath.endsWith(`/${relative}`));
-      // Retain inaccessible legacy/foreign-path records instead of losing their
-      // metadata during this security migration.
-      const exists = !isScoped || Boolean(await this.resolveLocalUri(record, scope));
-      if (exists) {
+    return this.withCatalogMutation(scope, async () => {
+      const all = await this.readCatalogForMutation(scope);
+      const remaining: OfflineMediaRecord[] = [];
+      let orphanCount = 0;
+      for (const record of all) {
+        const path = this.scopedMediaPath(record, scope);
+        // A missing video can still have a poster pending deletion. Preserve
+        // the entry unless all associated files are known to be gone.
+        if (path) {
+          try {
+            const info = await FileSystem.getInfoAsync(path);
+            if (!info.exists) {
+              await this.deleteRecordFiles(record, scope);
+              orphanCount++;
+              continue;
+            }
+          } catch {
+            // Unreadable or unsafe files are not confirmed orphans.
+          }
+        }
         remaining.push(record);
-      } else {
-        orphanCount++;
       }
-    }
-
-    if (orphanCount > 0) {
-      await AsyncStorage.setItem(
-        getScopedOfflineCatalogKey(scope),
-        JSON.stringify(remaining)
-      );
-    }
-
-    return orphanCount;
+      if (orphanCount > 0) {
+        await AsyncStorage.setItem(getScopedOfflineCatalogKey(scope), JSON.stringify(remaining));
+      }
+      return orphanCount;
+    });
   }
 
   /**
@@ -791,16 +793,9 @@ export class OfflineStorageService {
     scope?: OfflineStorageScope
   ): Promise<string | null> {
     const resolved = await this.resolveScope(scope);
-    if (!record?.localPath || !record.itemId || !resolved || !FileSystem.documentDirectory) return null;
-
-    const relative = buildDownloadRelativePath(resolved, record.itemId);
-    const stored = record.localPath;
-    if (stored !== relative &&
-        !(stored.startsWith("file:///") && stored.endsWith(`/${relative}`))) {
-      return null;
-    }
-
-    const candidate = `${FileSystem.documentDirectory}${relative}`;
+    if (!resolved) return null;
+    const candidate = this.scopedMediaPath(record, resolved);
+    if (!candidate) return null;
     try {
       const info = await FileSystem.getInfoAsync(candidate);
       return info.exists && !info.isDirectory ? candidate : null;

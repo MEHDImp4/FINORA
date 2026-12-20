@@ -274,6 +274,8 @@ export interface DownloadsTranslations {
   percentWatched: string;
   playOfflineTitle: string;
   deleteEpisodeTitle: string;
+  deleteFailedTitle: string;
+  deleteFailedDesc: string;
   deleteDownloadConfirmTitle: string;
   deleteDownloadConfirmDesc: string;
   deleteSeriesConfirmTitle: string;
