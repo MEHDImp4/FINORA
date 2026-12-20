@@ -29,12 +29,10 @@ async function settle() {
   }
 }
 
-/** Starts a download with in-memory auth headers (no secure-store dependency). */
-async function startWithHeaders(manager: DownloadManager, itemId: string) {
+/** Starts an anonymous test transfer; credential binding is tested separately. */
+async function startTransfer(manager: DownloadManager, itemId: string) {
   const item = makeItem(itemId);
-  const result = await manager.startDownload(item, undefined, {
-    headers: { "X-Emby-Token": "test-token" }
-  });
+  const result = await manager.startDownload(item, undefined, {});
   await settle();
   return { item, result };
 }
@@ -73,7 +71,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("keeps status downloading at 50 % progress", async () => {
-    const { result } = await startWithHeaders(manager, "prog-50");
+    const { result } = await startTransfer(manager, "prog-50");
     manager.updateProgress("prog-50", SIZE / 2, SIZE);
 
     const item = manager.getDownload("prog-50");
@@ -83,7 +81,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("never sets completed or completedAt at 100 % progress", async () => {
-    await startWithHeaders(manager, "prog-100");
+    await startTransfer(manager, "prog-100");
     manager.updateProgress("prog-100", SIZE, SIZE);
 
     const item = manager.getDownload("prog-100");
@@ -93,7 +91,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("emits no success notification when progress equals total", async () => {
-    await startWithHeaders(manager, "prog-notify");
+    await startTransfer(manager, "prog-notify");
     manager.updateProgress("prog-notify", SIZE, SIZE);
     await settle();
 
@@ -101,7 +99,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("stays unfinished when progress hits 100 % but downloadAsync is still pending", async () => {
-    await startWithHeaders(manager, "prog-pending");
+    await startTransfer(manager, "prog-pending");
     manager.updateProgress("prog-pending", SIZE, SIZE);
     await settle();
 
@@ -113,7 +111,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("finalizes then completes only after downloadAsync resolves with a valid file", async () => {
-    const { item } = await startWithHeaders(manager, "valid");
+    const { item } = await startTransfer(manager, "valid");
     manager.updateProgress("valid", SIZE, SIZE);
     await fileSystem.__completeTask(item.localPath, {
       writtenBytes: SIZE,
@@ -130,7 +128,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("fails (never completes) when the file is absent after resolution", async () => {
-    const { item } = await startWithHeaders(manager, "missing");
+    const { item } = await startTransfer(manager, "missing");
     manager.updateProgress("missing", SIZE, SIZE);
     fileSystem.__removeFile(item.localPath);
     await fileSystem.__completeTask(item.localPath, {
@@ -148,7 +146,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("fails when the file is smaller than the expected size", async () => {
-    const { item } = await startWithHeaders(manager, "short");
+    const { item } = await startTransfer(manager, "short");
     manager.updateProgress("short", 100_000_000, 1_000_000_000);
     fileSystem.__setFileSize(item.localPath, 100_000_000);
     await fileSystem.__completeTask(item.localPath, {
@@ -165,7 +163,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
 
   it("fails (never completes) when the offline catalog save fails", async () => {
     saveSpy.mockRejectedValueOnce(new Error("database locked"));
-    const { item } = await startWithHeaders(manager, "catalog-fail");
+    const { item } = await startTransfer(manager, "catalog-fail");
     manager.updateProgress("catalog-fail", SIZE, SIZE);
     await fileSystem.__completeTask(item.localPath, {
       writtenBytes: SIZE,
@@ -187,7 +185,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
     });
     saveSpy.mockReturnValueOnce(savePromise);
 
-    const { item } = await startWithHeaders(manager, "cancel-finalizing");
+    const { item } = await startTransfer(manager, "cancel-finalizing");
     manager.updateProgress("cancel-finalizing", SIZE, SIZE);
     await fileSystem.__completeTask(item.localPath, {
       writtenBytes: SIZE,
@@ -215,7 +213,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
     });
     saveSpy.mockReturnValueOnce(savePromise);
 
-    const { item } = await startWithHeaders(manager, "removed-finalizing");
+    const { item } = await startTransfer(manager, "removed-finalizing");
     manager.updateProgress("removed-finalizing", SIZE, SIZE);
     await fileSystem.__completeTask(item.localPath, {
       writtenBytes: SIZE,
@@ -233,13 +231,11 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("does not create a second native task when a download is retried", async () => {
-    const { item } = await startWithHeaders(manager, "retry-single");
+    const { item } = await startTransfer(manager, "retry-single");
     const taskCountBefore = fileSystem.__getDownloadTasks().length;
 
     // A duplicate start on an already-active download must reuse it.
-    await manager.startDownload(item, undefined, {
-      headers: { "X-Emby-Token": "test-token" }
-    });
+    await manager.startDownload(item, undefined, {});
     await settle();
     expect(fileSystem.__getDownloadTasks().length).toBe(taskCountBefore);
 
@@ -259,9 +255,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
 
     // Only one manager-owned task reference can exist; a repeat start is a no-op.
     const after = fileSystem.__getDownloadTasks().length;
-    await manager.startDownload(item, undefined, {
-      headers: { "X-Emby-Token": "test-token" }
-    });
+    await manager.startDownload(item, undefined, {});
     await settle();
     expect(fileSystem.__getDownloadTasks().length).toBe(after);
   });
@@ -273,7 +267,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
       return { remove: jest.fn() };
     }) as any);
 
-    await startWithHeaders(manager, "bg-state");
+    await startTransfer(manager, "bg-state");
     (manager as any).attachAppStateListener();
     manager.updateProgress("bg-state", SIZE / 2, SIZE);
 
@@ -297,7 +291,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
     });
     saveSpy.mockReturnValueOnce(savePromise);
 
-    const { item } = await startWithHeaders(manager, "fg");
+    const { item } = await startTransfer(manager, "fg");
     await settle();
     expect(BackgroundService.start).toHaveBeenCalled();
 
@@ -321,7 +315,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("stops the foreground service after the last item is cancelled", async () => {
-    await startWithHeaders(manager, "fg-cancel");
+    await startTransfer(manager, "fg-cancel");
     await settle();
     expect(BackgroundService.start).toHaveBeenCalled();
 
@@ -365,7 +359,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("fails (never completes) when 100 % progress is followed by a network error", async () => {
-    const { item } = await startWithHeaders(manager, "fake-100");
+    const { item } = await startTransfer(manager, "fake-100");
     manager.updateProgress("fake-100", SIZE, SIZE);
     await fileSystem.__completeTask(item.localPath, {
       writtenBytes: SIZE,
@@ -382,7 +376,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
   });
 
   it("emits the success notification exactly once (sequential + concurrent)", async () => {
-    await startWithHeaders(manager, "once");
+    await startTransfer(manager, "once");
     await manager.completeDownload("once", SIZE);
     await settle();
     expect(notifySpy).toHaveBeenCalledTimes(1);
@@ -401,7 +395,7 @@ describe("DownloadManager — completion & background lifecycle regressions", ()
     });
     saveSpy.mockReturnValueOnce(savePromise);
 
-    await startWithHeaders(manager, "once-concurrent");
+    await startTransfer(manager, "once-concurrent");
     const first = manager.completeDownload("once-concurrent", SIZE);
     const second = manager.completeDownload("once-concurrent", SIZE);
     resolveSave();

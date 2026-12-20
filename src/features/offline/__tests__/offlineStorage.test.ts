@@ -194,7 +194,7 @@ describe("OfflineStorageService", () => {
       itemId: "expired-item",
       title: "Old Watched Movie",
       type: "Movie",
-      localPath: "finora_downloads/old.mp4",
+      localPath: "file:///mock-documents/finora_downloads/server-test/user-test/expired-item.mp4",
       fileSizeBytes: 1500000000,
       totalTicks: 1000,
       playbackPositionTicks: 1000,
@@ -258,7 +258,7 @@ describe("OfflineStorageService", () => {
       itemId: "real-1",
       title: "Real File",
       type: "Movie",
-      localPath: "file:///mock-documents/finora_downloads/real.mp4",
+      localPath: "file:///mock-documents/finora_downloads/server-test/user-test/real-1.mp4",
       fileSizeBytes: 450000000,
       totalTicks: 1000,
       playbackPositionTicks: 0,
@@ -266,10 +266,10 @@ describe("OfflineStorageService", () => {
     };
 
     const orphanRecord: OfflineMediaRecord = {
-      itemId: "phantom-1",
+      itemId: "missing-1",
       title: "Phantom File",
       type: "Movie",
-      localPath: "file:///mock-documents/finora_downloads/missing.mp4",
+      localPath: "file:///mock-documents/finora_downloads/server-test/user-test/missing-1.mp4",
       fileSizeBytes: 7500000000,
       totalTicks: 1000,
       playbackPositionTicks: 0,

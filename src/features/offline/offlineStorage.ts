@@ -1,7 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as FileSystem from "expo-file-system/legacy";
 import { OfflineMediaRecord, SyncQueueEntry } from "./types";
-import { DOWNLOAD_ROOT_DIR, sanitizePathSegment } from "./downloadPaths";
+import { DOWNLOAD_ROOT_DIR, sanitizePathSegment, buildDownloadRelativePath } from "./downloadPaths";
 
 /**
  * DWN-05 — a suspect file is only deleted once it is clearly past any
@@ -130,7 +130,10 @@ export class OfflineStorageService {
       const accounts = parseArray<Partial<OfflineStorageScope>>(
         await AsyncStorage.getItem(SAVED_ACCOUNTS_STORAGE_KEY)
       );
+      const activeRaw = await AsyncStorage.getItem(ACTIVE_SESSION_STORAGE_KEY);
+      const active = activeRaw ? JSON.parse(activeRaw) as Partial<OfflineStorageScope> : null;
       const isOnlyAccount =
+        active?.serverId === scope.serverId && active?.userId === scope.userId &&
         accounts.length === 1 &&
         accounts[0]?.serverId === scope.serverId &&
         accounts[0]?.userId === scope.userId;
@@ -147,7 +150,13 @@ export class OfflineStorageService {
       ]);
 
       if (scopedCatalog === null && legacyCatalog !== null) {
-        await AsyncStorage.setItem(catalogKey, legacyCatalog);
+        const records = parseArray<OfflineMediaRecord>(legacyCatalog);
+        // Only a legacy catalog with a unique saved owner can claim an explicitly
+        // recorded unscoped file. Never search by itemId or filename alone.
+        for (const record of records) {
+          await this.migrateLegacyFile(record, scope);
+        }
+        await AsyncStorage.setItem(catalogKey, JSON.stringify(records));
         await AsyncStorage.removeItem(OFFLINE_CATALOG_STORAGE_KEY);
       }
 
@@ -157,6 +166,29 @@ export class OfflineStorageService {
       }
     } catch {
       // Migration is best effort. Never fall back to exposing a global catalog.
+    }
+  }
+
+  private async migrateLegacyFile(record: OfflineMediaRecord, scope: OfflineStorageScope): Promise<void> {
+    if (!record?.localPath || !record.itemId || !FileSystem.documentDirectory) return;
+    const safeId = sanitizePathSegment(record.itemId);
+    const legacyNames = [safeId, `movie_${safeId}`, `ep_${safeId}`];
+    const relative = legacyNames.map((name) => `${DOWNLOAD_ROOT_DIR}/${name}.mp4`).find(
+      (path) => record.localPath === path ||
+        (record.localPath.startsWith("file:///") && record.localPath.endsWith(`/${path}`))
+    );
+    if (!relative) return;
+    const from = `${FileSystem.documentDirectory}${relative}`;
+    const to = `${FileSystem.documentDirectory}${buildDownloadRelativePath(scope, record.itemId)}`;
+    try {
+      const source = await FileSystem.getInfoAsync(from);
+      const destination = await FileSystem.getInfoAsync(to);
+      if (!source.exists || source.isDirectory || destination.exists) return;
+      await FileSystem.makeDirectoryAsync(to.slice(0, to.lastIndexOf("/") + 1), { intermediates: true });
+      await FileSystem.moveAsync({ from, to });
+      record.localPath = to;
+    } catch {
+      // Preserve the record and never expose an unproven global path on failure.
     }
   }
 
@@ -237,9 +269,10 @@ export class OfflineStorageService {
       getScopedOfflineCatalogKey(resolved),
       JSON.stringify(filtered)
     );
-    if (item?.localPath && typeof FileSystem.deleteAsync === "function") {
+    const localUri = item ? await this.resolveLocalUri(item, resolved) : null;
+    if (localUri && typeof FileSystem.deleteAsync === "function") {
       try {
-        await FileSystem.deleteAsync(item.localPath, { idempotent: true });
+        await FileSystem.deleteAsync(localUri, { idempotent: true });
       } catch {
         // Safe deletion
       }
@@ -273,9 +306,10 @@ export class OfflineStorageService {
     );
 
     for (const ep of seriesEpisodes) {
-      if (ep.localPath && typeof FileSystem.deleteAsync === "function") {
+      const localUri = await this.resolveLocalUri(ep, scope);
+      if (localUri && typeof FileSystem.deleteAsync === "function") {
         try {
-          await FileSystem.deleteAsync(ep.localPath, { idempotent: true });
+          await FileSystem.deleteAsync(localUri, { idempotent: true });
         } catch {
           // Safe deletion
         }
@@ -345,9 +379,10 @@ export class OfflineStorageService {
       if (item.completedWatchedAt && now - item.completedWatchedAt >= retentionMs) {
         expiredIds.push(item.itemId);
 
-        if (item.localPath && typeof FileSystem.deleteAsync === "function") {
+        const localUri = await this.resolveLocalUri(item, scope);
+        if (localUri && typeof FileSystem.deleteAsync === "function") {
           try {
-            await FileSystem.deleteAsync(item.localPath, { idempotent: true });
+            await FileSystem.deleteAsync(localUri, { idempotent: true });
           } catch {
             // Safe deletion
           }
@@ -664,7 +699,8 @@ export class OfflineStorageService {
     totalPhysicalBytes: number;
     hasOrphans: boolean;
   }> {
-    const all = await this.getAllOfflineMedia();
+    const scope = await this.resolveScope();
+    const all = scope ? await this.getAllOfflineMedia(scope) : [];
     let totalPhysicalBytes = 0;
     let hasOrphans = false;
 
@@ -673,9 +709,10 @@ export class OfflineStorageService {
         let fileExists = false;
         let actualBytes = 0;
 
-        if (record.localPath && typeof FileSystem.getInfoAsync === "function") {
+        const localUri = scope ? await this.resolveLocalUri(record, scope) : null;
+        if (localUri) {
           try {
-            const info = await FileSystem.getInfoAsync(record.localPath);
+            const info = await FileSystem.getInfoAsync(localUri);
             if (info && info.exists) {
               fileExists = true;
               actualBytes =
@@ -721,15 +758,12 @@ export class OfflineStorageService {
     let orphanCount = 0;
 
     for (const record of all) {
-      let exists = false;
-      if (record.localPath && typeof FileSystem.getInfoAsync === "function") {
-        try {
-          const info = await FileSystem.getInfoAsync(record.localPath);
-          exists = !!(info && info.exists);
-        } catch {
-          exists = false;
-        }
-      }
+      const relative = buildDownloadRelativePath(scope, record.itemId);
+      const isScoped = record.localPath === relative ||
+        (record.localPath?.startsWith("file:///") && record.localPath.endsWith(`/${relative}`));
+      // Retain inaccessible legacy/foreign-path records instead of losing their
+      // metadata during this security migration.
+      const exists = !isScoped || Boolean(await this.resolveLocalUri(record, scope));
       if (exists) {
         remaining.push(record);
       } else {
@@ -748,78 +782,33 @@ export class OfflineStorageService {
   }
 
   /**
-   * Resolves the actual physical local filesystem URI for an offline media record.
-   * Handles relative paths, changed documentDirectory sandbox GUIDs across app launches,
-   * and verifies physical file presence.
+   * Resolve only the deterministic path of this (server, user, item). A stored
+   * path may have an old sandbox prefix, but it must identify the same scoped
+   * file. Never probe another account's path or guess a global filename.
    */
-  public async resolveLocalUri(record: OfflineMediaRecord): Promise<string | null> {
-    if (!record) return null;
+  public async resolveLocalUri(
+    record: OfflineMediaRecord,
+    scope?: OfflineStorageScope
+  ): Promise<string | null> {
+    const resolved = await this.resolveScope(scope);
+    if (!record?.localPath || !record.itemId || !resolved || !FileSystem.documentDirectory) return null;
 
-    if (record.localPath && typeof FileSystem.getInfoAsync === "function") {
-      try {
-        const info = await FileSystem.getInfoAsync(record.localPath);
-        if (info && info.exists) {
-          return record.localPath;
-        }
-      } catch {
-        // Fallback to searching in current documentDirectory
-      }
+    const relative = buildDownloadRelativePath(resolved, record.itemId);
+    const stored = record.localPath;
+    if (stored !== relative &&
+        !(stored.startsWith("file:///") && stored.endsWith(`/${relative}`))) {
+      return null;
     }
 
-    if (FileSystem.documentDirectory && typeof FileSystem.getInfoAsync === "function") {
-      // itemId originates from Jellyfin, so it is sanitized before being used
-      // as a path segment (DWN-04). Legacy name variants are kept as fallbacks.
-      const safeItemId = sanitizePathSegment(record.itemId);
-      const candidates: string[] = [
-        `${FileSystem.documentDirectory}${DOWNLOAD_ROOT_DIR}/${safeItemId}.mp4`,
-        `${FileSystem.documentDirectory}${DOWNLOAD_ROOT_DIR}/ep_${safeItemId}.mp4`,
-        `${FileSystem.documentDirectory}${DOWNLOAD_ROOT_DIR}/movie_${safeItemId}.mp4`
-      ];
-
-      if (record.localPath) {
-        // Reconstruct the path from its stable portion after "finora_downloads/".
-        // This survives the sandbox GUID changing across app reinstalls and keeps
-        // the server/user namespace intact.
-        const normalizedStored = record.localPath.replace(/\\/g, "/");
-        const marker = `${DOWNLOAD_ROOT_DIR}/`;
-        const markerIndex = normalizedStored.indexOf(marker);
-        if (markerIndex >= 0) {
-          const relative = normalizedStored.slice(markerIndex + marker.length);
-          if (relative) {
-            candidates.unshift(`${FileSystem.documentDirectory}${marker}${relative}`);
-          }
-        }
-
-        const filename = record.localPath.split("/").pop();
-        if (filename && filename !== sanitizePathSegment(filename)) {
-          candidates.unshift(
-            `${FileSystem.documentDirectory}${DOWNLOAD_ROOT_DIR}/${sanitizePathSegment(filename)}`
-          );
-        } else if (filename) {
-          candidates.unshift(`${FileSystem.documentDirectory}${DOWNLOAD_ROOT_DIR}/${filename}`);
-        }
-      }
-
-      for (const candidate of candidates) {
-        try {
-          const info = await FileSystem.getInfoAsync(candidate);
-          if (info && info.exists) {
-            return candidate;
-          }
-        } catch {
-          // Check next candidate
-        }
-      }
+    const candidate = `${FileSystem.documentDirectory}${relative}`;
+    try {
+      const info = await FileSystem.getInfoAsync(candidate);
+      return info.exists && !info.isDirectory ? candidate : null;
+    } catch {
+      return null;
     }
-
-    if (record.localPath) {
-      return record.localPath.startsWith("file://")
-        ? record.localPath
-        : `file://${record.localPath}`;
-    }
-
-    return null;
   }
+
 }
 
 export const offlineStorageService = new OfflineStorageService();

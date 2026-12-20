@@ -135,7 +135,7 @@ describe("DWN-05 transactional completion and delete race", () => {
         localPath
       },
       undefined,
-      { headers: { "X-Emby-Token": "t" } }
+      {}
     );
     await settle();
     return localPath;

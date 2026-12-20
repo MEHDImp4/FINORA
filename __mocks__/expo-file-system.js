@@ -52,6 +52,13 @@ const deleteAsync = jest.fn(async (uri) => {
   fileSizes.set(normalize(uri), null);
 });
 
+const moveAsync = jest.fn(async ({ from, to }) => {
+  const info = infoFor(from);
+  if (!info.exists || infoFor(to).exists) throw new Error("Invalid file move");
+  fileSizes.set(normalize(to), info.size);
+  fileSizes.set(normalize(from), null);
+});
+
 const makeDirectoryAsync = jest.fn(async () => {});
 const readDirectoryAsync = jest.fn(async () => []);
 
@@ -165,6 +172,7 @@ module.exports = {
   cacheDirectory: "file:///mock-cache/",
   getInfoAsync,
   makeDirectoryAsync,
+  moveAsync,
   readDirectoryAsync,
   deleteAsync,
   createDownloadResumable,
